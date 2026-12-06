@@ -81,11 +81,12 @@ unrelated user plugins; saved authentication is retained. Existing user settings
 are not rewritten.
 
 Only the coordinator can fetch/push and manage worktrees. An agent may
-save an explicit follow-up in `HANDOFF.json`; the coordinator inspects it
+include an explicit follow-up in its final response; the coordinator inspects it
 against the authorized scope before submitting the next job. Do not launch
 an authenticated agent recursively inside another agent's sandbox. No
 credential sharing, network exception or sandbox weakening is needed for
-this sequential workflow.
+this sequential workflow. No handoff file is written in a review worktree;
+follow-up metadata stays in the private job output and does not bypass file scope.
 
 The original `controller.lock` name is deliberately preserved for compatibility
 with older coordinator jobs: one exclusive local lease serializes all jobs,
@@ -94,6 +95,11 @@ descriptor so an exited coordinator does not itself release a live child's lease
 The lease serializes helper jobs; it cannot stop a human or unrelated tool
 editing files outside the helper. Freeze the author checkout during review.
 Separate worktrees prevent accidental edits to the same physical files.
+The inherited lease is a cooperative scheduling mechanism, not protection
+against a deliberately hostile child unlocking its inherited descriptor.
+Claude Bash did not inherit that descriptor in the observed review; propagation
+into Codex tool processes has not been independently established. Keep this
+limitation separate from sandbox filesystem and network restrictions.
 The reviewer fixes only the permitted scope, runs tests and saves changes.
 The coordinator inspects the diff and commits it in the reviewer worktree,
 then transfers that commit to the task branch. The other agent reviews the
@@ -151,7 +157,10 @@ redirect the SHA and clean-checkout checks to another repository.
 
 The author checkout must be the root of a real development worktree under
 `/opt/ems-dev`, clean, on the supplied task branch and at the supplied SHA.
-Origin must match the supplied repository. The approved baseline must be an
+Origin must match the supplied repository and GitHub: HTTPS uses `github.com`;
+SSH aliases are resolved locally with `ssh -G` and must have effective
+`HostName github.com`. Existing aliases and identities are not modified.
+Other hosts and protocols are rejected before remote Git checks. The approved baseline must be an
 ancestor. The coordinator verifies both remote branch and `refs/pull/<PR>/head`
 at entry and exit; stale/unpublished/moved heads block handoff. GitHub Issue/PR
 ownership and external reviewers are checked by the human/coordinating agent
@@ -163,7 +172,11 @@ automatically. Post-job checks fingerprint other registered checkouts, including
 pre-existing dirty state, and detect changed author HEAD/branch or remote tips.
 Claude's dynamic write denials include other worktrees, Git metadata and the
 engineering toolchains. The policy must retain required credential/production
-denials and strict network/sandbox settings or startup fails closed.
+denials and strict network/sandbox settings or startup fails closed. Its key
+structure must match the reviewed repository template; only additional deny
+entries are permitted. Unknown settings, filesystem grants, weakened sandbox
+flags, additional directories and permission allow rules are rejected. This
+validation applies before dynamic per-job denials are appended.
 
 `--test-python` selects an existing isolated engineering interpreter under
 `/opt/ems-dev/toolchains/<name>/bin/python`. It changes only the permitted

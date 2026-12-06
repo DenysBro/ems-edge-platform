@@ -185,7 +185,7 @@ class HandoffTests(unittest.TestCase):
                     self.assertEqual(h.run('codex',self.sha,'audit',prompt),3)
 
     def test_explicit_task_context_rejects_wrong_repository_and_scope(self):
-        self.git('remote','add','origin','git@github.com:example/project.git')
+        self.git('remote','add','origin','https://github.com/example/project.git')
         args=SimpleNamespace(sha=self.sha,baseline=self.sha,repository='example/project',
                              repo=self.repo,issue=52,pr=84,branch='fix/task',mode='audit-fix',
                              scope_path=['allowed.txt'],test_python=Path('/opt/ems-dev/toolchains/foundation/bin/python'))
@@ -198,6 +198,78 @@ class HandoffTests(unittest.TestCase):
                 with self.subTest(field=field),self.assertRaises(ValueError): h.configure_task(args)
                 setattr(args,field,old)
         with self.assertRaises(ValueError): h.configure_task(args)
+
+    def test_origin_host_is_github_or_resolved_ssh_alias(self):
+        h.validate_origin_host('https://github.com/example/project.git')
+        with patch.object(h.subprocess, 'check_output', return_value='hostname github.com\nuser git\n') as ssh:
+            h.validate_origin_host('git@github-project:example/project.git')
+            self.assertEqual(ssh.call_args.args[0], ['ssh', '-G', 'git@github-project'])
+        for origin in ['https://mirror.example/example/project.git',
+                       'https://github.com.evil/example/project.git',
+                       'https://github.com@evil/example/project.git',
+                       'file:///tmp/repo', 'git@-G:example/project.git']:
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                h.validate_origin_host(origin)
+        with patch.object(h.subprocess, 'check_output', return_value='hostname mirror.example\n'):
+            with self.assertRaises(ValueError):
+                h.validate_origin_host('git@github-project:example/project.git')
+
+    def test_policy_rejects_grants_unknown_keys_and_removed_denials(self):
+        template=Path(__file__).resolve().parents[1]/'claude-settings.json'
+        mutations = [
+            lambda s:s['sandbox']['filesystem'].update(allowWrite=['~/.local/bin']),
+            lambda s:s['sandbox']['filesystem'].update(allowRead=['~/.ssh']),
+            lambda s:s['sandbox'].update(enableWeakerNestedSandbox=True),
+            lambda s:s['sandbox']['network'].update(allowUnixSockets=['/tmp/socket']),
+            lambda s:s['sandbox']['network'].update(allowedDomains=['*']),
+            lambda s:s['permissions'].update(allow=['Bash(*)']),
+            lambda s:s['permissions'].update(additionalDirectories=['/']),
+            lambda s:s['permissions']['deny'].remove('Bash(git push *)'),
+            lambda s:s.update(hooks={}),
+            lambda s:s.update(mcpServers={}),
+            lambda s:s['sandbox'].update(enabled=1),
+        ]
+        for mutate in mutations:
+            settings=json.loads(template.read_text());mutate(settings)
+            f=self.root/'policy.json';f.write_text(json.dumps(settings))
+            with self.subTest(settings=settings), patch.object(h,'SETTINGS',f):
+                with self.assertRaises(ValueError): h.agent_command('claude', self.repo, 'audit-fix')
+        # Additional restrictions are safe; required entries may not be removed.
+        settings=json.loads(template.read_text())
+        settings['permissions']['deny'].append('Read(//extra/**)')
+        settings['sandbox']['filesystem']['denyWrite'].append('/extra')
+        f.write_text(json.dumps(settings))
+        with patch.object(h,'SETTINGS',f):
+            h.agent_command('claude', self.repo, 'audit-fix')
+
+    def test_wrong_https_host_rejected_before_task_configuration(self):
+        self.git('remote','add','origin','https://mirror.example/example/project.git')
+        args=SimpleNamespace(sha=self.sha,baseline=self.sha,repository='example/project',
+                             repo=self.repo,issue=52,pr=84,branch='fix/task',mode='audit-fix',
+                             scope_path=['allowed.txt'],test_python=Path('/opt/ems-dev/toolchains/foundation/bin/python'))
+        with patch.object(Path,'is_relative_to',return_value=True):
+            with self.assertRaises(ValueError): h.configure_task(args)
+
+    def test_followup_request_needs_no_out_of_scope_file(self):
+        prompt=self.root/'prompt';prompt.write_text('Request a follow-up from the other agent.')
+        with patch.object(h,'verify_remote'):
+            path=h.prepare('codex',self.sha)
+        real_run=subprocess.run
+        def child(*args, **kwargs):
+            if args[0][0]=='git': return real_run(*args,**kwargs)
+            instructions=kwargs['input']
+            # Reproduce the old instruction's conflict: a compliant child writes
+            # its requested handoff file, which then invalidates the scoped job.
+            if 'as HANDOFF.json in this worktree' in instructions:
+                (kwargs['cwd']/'HANDOFF.json').write_text('{"target_agent":"claude"}')
+            else:
+                self.assertIn('handoff in the final response',instructions)
+            return subprocess.CompletedProcess(args[0],0)
+        with patch.object(h,'verify_remote'),patch.object(h,'prepare',return_value=path),patch.object(h,'agent_command',return_value=['synthetic']),patch.object(h.subprocess,'run',side_effect=child),patch('builtins.print'):
+            self.assertEqual(h.run('codex',self.sha,'audit-fix',prompt),0)
+        result=json.loads(next(h.STATE.glob('*/result.json')).read_text())
+        self.assertEqual(result['changed_paths'],[])
+        self.assertEqual(result['integrity_violations'],[])
 
     def test_invalid_prompt_never_creates_job(self):
         with patch.object(h,'lock') as lock:
