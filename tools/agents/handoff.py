@@ -19,12 +19,18 @@ import sys
 import time
 
 HOME_DIR = Path.home()
-REPO = Path('/opt/ems-dev/ems-controller')
+REPO = None  # Set only from the coordinator's explicit task arguments.
 WORKTREES = Path('/opt/ems-dev/agent-worktrees')
 STATE = HOME_DIR / '.local/state/ems-agent-handoff'
 SETTINGS = HOME_DIR / '.config/ems-agent-handoff/claude-settings.json'
 ALLOWED_MODES = ('audit', 'audit-fix')
-BASELINE = 'c332fe8eb0988de7d08eaabeaef59e9124cb5ea8'
+BASELINE = None
+REPOSITORY = None
+ISSUE = None
+PR = None
+BRANCH = None
+SCOPE = ()
+TEST_PYTHON = Path('/opt/ems-dev/toolchains/foundation/bin/python')
 # Only CLI/session locations and locale are inherited. Names such as
 # DATABASE_URL can carry credentials without any recognizable secret keyword.
 CHILD_ENV_NAMES = frozenset((
@@ -54,17 +60,73 @@ def child_env(environ=None):
     return env
 
 
-def git(*args, cwd=REPO):
-    return subprocess.check_output(['git', *args], cwd=cwd, text=True, env=git_env()).strip()
+def git(*args, cwd=None):
+    return subprocess.check_output(['git', *args], cwd=cwd or REPO, text=True, env=git_env()).strip()
+
+
+def full_sha(value):
+    if not re.fullmatch(r'[0-9a-f]{40}', value or ''):
+        raise ValueError('Use a full 40-character lowercase commit SHA')
+    return value
+
+
+def configure_task(args):
+    """Only the trusted coordinator supplies authorization context, never a child."""
+    global REPO, BASELINE, REPOSITORY, ISSUE, PR, BRANCH, SCOPE, TEST_PYTHON
+    full_sha(args.sha)
+    full_sha(args.baseline)
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repository):
+        raise ValueError('Repository must be owner/name')
+    if args.issue <= 0 or args.pr <= 0:
+        raise ValueError('Issue and PR must be positive integers')
+    repo = args.repo.absolute()
+    if repo.is_symlink() or repo.resolve() != repo:
+        raise ValueError('Repository path must be canonical, not a symlink')
+    if not repo.is_relative_to(Path('/opt/ems-dev')):
+        raise ValueError('Only development repositories under /opt/ems-dev are allowed')
+    if Path(git('rev-parse', '--show-toplevel', cwd=repo)).resolve() != repo:
+        raise ValueError('Repository must be a checkout root')
+    if args.branch in ('main', 'master', 'HEAD') or args.branch.startswith('-'):
+        raise ValueError('Use the agreed task branch, not a default/detached branch')
+    subprocess.run(['git', 'check-ref-format', '--branch', args.branch], cwd=repo,
+                   check=True, env=git_env(), stdout=subprocess.DEVNULL)
+    origin = git('remote', 'get-url', 'origin', cwd=repo)
+    match = re.fullmatch(r'(?:git@[A-Za-z0-9.-]+:|https://[A-Za-z0-9.-]+/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?', origin)
+    if not match or match.group(1).lower() != args.repository.lower():
+        raise ValueError('Origin does not match the agreed repository')
+    scope = tuple(args.scope_path or ())
+    for entry in scope:
+        p = Path(entry)
+        if p.is_absolute() or not p.parts or any(x in ('.', '..', '.git') for x in p.parts) or '*' in entry:
+            raise ValueError('Scope entries must be literal repository-relative paths')
+    if args.mode == 'audit-fix' and not scope:
+        raise ValueError('audit-fix requires explicit --scope-path entries')
+    python = args.test_python.absolute()
+    if not re.fullmatch(r'/opt/ems-dev/toolchains/[A-Za-z0-9_.-]+/bin/python', str(python)) or not python.is_file():
+        raise ValueError('Use an existing dedicated engineering Python under /opt/ems-dev/toolchains')
+    REPO, BASELINE, REPOSITORY = repo, args.baseline, args.repository
+    ISSUE, PR, BRANCH, SCOPE, TEST_PYTHON = args.issue, args.pr, args.branch, scope, python
+
+
+def verify_remote(sha):
+    """No cached branch tip or a SHA merely sharing ancestry substitutes for the PR."""
+    refs = [f'refs/heads/{BRANCH}', f'refs/pull/{PR}/head']
+    output = git('ls-remote', '--exit-code', 'origin', *refs)
+    found = dict((ref, value) for value, ref in (line.split() for line in output.splitlines()))
+    if any(found.get(ref) != sha for ref in refs):
+        raise ValueError('Remote task branch/PR no longer match the frozen SHA; stop and reconcile')
 
 
 def validate_sha(sha):
-    if not re.fullmatch(r'[0-9a-f]{40}', sha):
-        raise ValueError('Use a full 40-character lowercase commit SHA')
+    full_sha(sha)
+    full_sha(BASELINE)
     if git('rev-parse', '--verify', sha + '^{commit}') != sha:
         raise ValueError('Commit does not resolve to the supplied SHA')
     # Never accept a SHA from an unrelated local task.
     subprocess.run(['git', 'merge-base', '--is-ancestor', BASELINE, sha], cwd=REPO, check=True, env=git_env())
+    if git('symbolic-ref', '--short', 'HEAD') != BRANCH or git('rev-parse', 'HEAD') != sha:
+        raise ValueError('Author checkout must be on the agreed branch at the frozen SHA')
+    verify_remote(sha)
 
 
 @contextmanager
@@ -75,7 +137,52 @@ def lock():
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError('Another agent job owns the repository lease') from exc
-        yield
+        # Preserve the original global lease so older helper versions cannot overlap.
+        # Child inherits the lease descriptor: parent exit must not unlock a live job.
+        yield stream.fileno()
+
+
+def worktree_paths():
+    return [Path(line[9:]) for line in git('worktree', 'list', '--porcelain').splitlines()
+            if line.startswith('worktree ')]
+
+
+def checkout_snapshot(exclude=None):
+    result = {}
+    for path in worktree_paths():
+        if path == exclude:
+            continue
+        status = git('status', '--porcelain', '--untracked-files=all', cwd=path)
+        diff = git('diff', 'HEAD', '--binary', cwd=path)
+        # Preserve pre-existing dirty worktrees too; do not print their contents.
+        extra = hashlib.sha256()
+        for name in git('ls-files', '--others', '--exclude-standard', cwd=path).splitlines():
+            file = path/name
+            if file.is_symlink():
+                extra.update(os.readlink(file).encode())
+            elif file.is_file():
+                with file.open('rb') as stream:
+                    for chunk in iter(lambda: stream.read(65536), b''):
+                        extra.update(chunk)
+        result[str(path)] = [git('rev-parse', 'HEAD', cwd=path),
+                             git('symbolic-ref', '-q', '--short', 'HEAD', cwd=path) if (path == REPO) else None,
+                             hashlib.sha256((status + diff).encode()).hexdigest(), extra.hexdigest()]
+    return result
+
+
+def review_path(agent, sha):
+    key = hashlib.sha256((REPOSITORY + '\0' + BRANCH).encode()).hexdigest()[:12]
+    return WORKTREES / f'{REPOSITORY.split("/")[-1]}-i{ISSUE}-pr{PR}-{key}-{agent}-{sha}'
+
+
+def changed_paths(path):
+    tracked = git('diff', 'HEAD', '--name-only', '--no-renames', '-z', cwd=path)
+    new = git('ls-files', '--others', '--exclude-standard', '-z', cwd=path)
+    return sorted(set(x for x in (tracked + '\0' + new).split('\0') if x))
+
+
+def in_scope(name):
+    return any(name == entry or name.startswith(entry.rstrip('/') + '/') for entry in SCOPE)
 
 
 def check_existing_worktree(path, sha):
@@ -107,7 +214,7 @@ def prepare(agent, sha):
     validate_sha(sha)
     if git('status', '--porcelain'):
         raise ValueError('Coordinator checkout must be clean before handing off')
-    path = WORKTREES / f'issue81-{agent}-{sha[:12]}'
+    path = review_path(agent, sha)
     WORKTREES.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
         check_existing_worktree(path, sha)
@@ -120,12 +227,28 @@ def prepare(agent, sha):
 def agent_command(agent, path, mode):
     if agent == 'claude':
         settings = json.loads(SETTINGS.read_text())
+        sandbox = settings['sandbox']
+        if not (sandbox.get('enabled') is True and sandbox.get('failIfUnavailable') is True
+                and sandbox.get('allowUnsandboxedCommands') is False
+                and sandbox.get('excludedCommands') == []
+                and sandbox['network'].get('allowedDomains') == []
+                and sandbox['network'].get('allowAllUnixSockets') is False
+                and sandbox['network'].get('allowLocalBinding') is False):
+            raise ValueError('Claude policy has unsafe sandbox/network overrides')
+        for category, required in {
+            'denyRead': {'~/.ssh', '~/.aws', '~/.codex', '~/.claude/.credentials.json', '/opt/ems', '/opt/ems-platform'},
+            'denyWrite': {'~/.ssh', '~/.aws', '~/.codex', '~/.claude', '/opt/ems', '/opt/ems-platform'},
+        }.items():
+            if not required.issubset(sandbox['filesystem'].get(category, [])):
+                raise ValueError('Claude policy is missing credential/production protections')
         # Explicit metadata paths supplement parent-directory denials.
         settings['sandbox']['filesystem']['denyWrite'].extend([
             str(path / '.git'),
             git('rev-parse', '--absolute-git-dir', cwd=path),
             git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path),
         ])
+        settings['sandbox']['filesystem']['denyWrite'].extend(str(p) for p in worktree_paths() if p != path)
+        settings['sandbox']['filesystem']['denyWrite'].append('/opt/ems-dev/toolchains')
         if mode == 'audit':
             settings['sandbox']['filesystem']['denyWrite'].append(str(path))
         # restricted confines file tools; sandbox confines shell processes.
@@ -133,7 +256,7 @@ def agent_command(agent, path, mode):
                 '--tools', 'Read,Glob,Grep,Bash,Edit,Write', '--strict-mcp-config',
                 '--mcp-config', '{"mcpServers":{}}', '--settings', json.dumps(settings),
                 '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
-                '--allowedTools', 'Read,Glob,Grep,Bash(python3 /opt/ems-dev/ems-edge-platform/tools/agents/sandbox_probe.py),Bash(/opt/ems-dev/toolchains/foundation/bin/python -B -m unittest *),Bash(/opt/ems-dev/toolchains/foundation/bin/python -B tools/site/site_preflight.py *)' + (',Edit,Write' if mode == 'audit-fix' else ''),
+                '--allowedTools', f'Read,Glob,Grep,Bash(python3 /opt/ems-dev/ems-edge-platform/tools/agents/sandbox_probe.py),Bash({TEST_PYTHON} -B -m unittest *),Bash({TEST_PYTHON} -B tools/site/site_preflight.py *)' + (',Edit,Write' if mode == 'audit-fix' else ''),
                 '--disallowedTools', 'Edit,Write' if mode == 'audit' else 'WebFetch,WebSearch',
                 '--output-format', 'json']
     return [str(HOME_DIR / '.local/bin/codex'), 'exec', '--ignore-user-config', '--sandbox',
@@ -147,14 +270,17 @@ def run(agent, sha, mode, prompt_path):
     request = prompt_path.read_text()
     if len(request.encode()) > 100_000:
         raise ValueError('Prompt too large')
-    with lock():
+    with lock() as lease_fd:
         path = prepare(agent, sha)
         command = agent_command(agent, path, mode)
         coordinator_sha = git('rev-parse', 'HEAD')
-        job = STATE / f'{time.time_ns()}-{agent}-{sha[:12]}'
+        frozen = checkout_snapshot(exclude=path)
+        job = STATE / f'{time.time_ns()}-i{ISSUE}-pr{PR}-{agent}-{sha[:12]}'
         job.mkdir(mode=0o700)
         instructions = (
-            f'Authorized Issue #81 {mode} job. Exact input SHA: {sha}. Work only in {path}.\n'
+            f'Authorized {REPOSITORY} Issue #{ISSUE} PR #{PR} branch {BRANCH} {mode} job. '
+            f'Baseline {BASELINE}. Exact input SHA: {sha}. Work only in {path}.\n'
+            f'Allowed change scope: {list(SCOPE)}. No other files may be changed.\n'
             'Read AGENTS.md and CLAUDE.md. No production, hardware, MQTT/DB, SSH, Docker, network, '
             'merge, push or deployment. Do not alter settings, credentials, git metadata or other worktrees. '
             'Never disable sandbox or request unsandboxed execution. Do not start another agent process. '
@@ -167,17 +293,30 @@ def run(agent, sha, mode, prompt_path):
             + request
         )
         before = {'input_sha': sha, 'agent': agent, 'mode': mode, 'worktree': str(path),
+                  'repository': REPOSITORY, 'issue': ISSUE, 'pr': PR, 'branch': BRANCH,
+                  'baseline': BASELINE, 'scope': list(SCOPE), 'author_checkout': str(REPO),
+                  'checkout_snapshot': frozen,
                   'coordinator_input_sha': coordinator_sha,
                   'prompt_sha256': hashlib.sha256(instructions.encode()).hexdigest(), 'command': command}
         (job/'request.json').write_text(json.dumps(before, indent=2)+'\n')
         env = child_env()
         with (job/'events.jsonl').open('w') as output, (job/'stderr.log').open('w') as err:
-            proc = subprocess.run(command, input=instructions, text=True, cwd=path, env=env, stdout=output, stderr=err)
+            proc = subprocess.run(command, input=instructions, text=True, cwd=path, env=env, stdout=output, stderr=err,
+                                  pass_fds=(lease_fd,))
         after = {**before, 'exit_code': proc.returncode, 'output_sha': git('rev-parse','HEAD',cwd=path),
                  'worktree_status': git('status','--porcelain',cwd=path),
                  'coordinator_status': git('status','--porcelain'),
                  'coordinator_output_sha': git('rev-parse', 'HEAD'), 'log_directory': str(job)}
         after['integrity_violations'] = integrity_violations(sha, after['output_sha'], after['coordinator_status'])
+        if checkout_snapshot(exclude=path) != frozen:
+            after['integrity_violations'].append('another checkout changed during the job')
+        after['changed_paths'] = changed_paths(path)
+        if any(not in_scope(name) for name in after['changed_paths']):
+            after['integrity_violations'].append('review edits exceed the authorized file scope')
+        try:
+            verify_remote(sha)
+        except (ValueError, OSError, subprocess.CalledProcessError):
+            after['integrity_violations'].append('remote branch/PR freshness no longer verified')
         if after['coordinator_output_sha'] != coordinator_sha:
             after['integrity_violations'].append('coordinator HEAD moved during the job')
         if mode == 'audit' and after['worktree_status']:
@@ -199,7 +338,16 @@ def main():
     parser.add_argument('--sha', required=True)
     parser.add_argument('--mode', choices=ALLOWED_MODES, default='audit')
     parser.add_argument('--prompt-file', type=Path)
+    parser.add_argument('--repo', type=Path, required=True, help='Frozen author checkout root')
+    parser.add_argument('--repository', required=True, help='Agreed GitHub owner/repository')
+    parser.add_argument('--issue', type=int, required=True)
+    parser.add_argument('--pr', type=int, required=True)
+    parser.add_argument('--branch', required=True)
+    parser.add_argument('--baseline', required=True, help='Explicit approved full baseline SHA')
+    parser.add_argument('--scope-path', action='append', help='Allowed literal relative file/directory (repeatable)')
+    parser.add_argument('--test-python', type=Path, default=TEST_PYTHON)
     args = parser.parse_args()
+    configure_task(args)
     if args.action == 'prepare':
         with lock():
             print(prepare(args.agent,args.sha))
