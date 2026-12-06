@@ -24,10 +24,40 @@ WORKTREES = Path('/opt/ems-dev/agent-worktrees')
 STATE = HOME_DIR / '.local/state/ems-agent-handoff'
 SETTINGS = HOME_DIR / '.config/ems-agent-handoff/claude-settings.json'
 ALLOWED_MODES = ('audit', 'audit-fix')
+BASELINE = 'c332fe8eb0988de7d08eaabeaef59e9124cb5ea8'
+# Explicit names plus a name pattern: a list of six names alone let other
+# inherited secrets (for example GH_TOKEN) reach the agent process.
+SECRET_ENV_NAMES = frozenset(('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+                              'OPENAI_API_KEY', 'CODEX_API_KEY', 'SSH_AUTH_SOCK'))
+SECRET_ENV_PATTERN = re.compile(
+    r'TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ASKPASS|AUTH_SOCK', re.IGNORECASE)
+SECRET_ENV_PREFIXES = ('AWS_', 'GIT_')
+
+
+def git_env(environ=None):
+    """Environment for coordinator Git calls.
+
+    Inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE would silently point every
+    check (exact SHA, clean checkout, worktree HEAD) at a different repository.
+    """
+    source = os.environ if environ is None else environ
+    env = {key: value for key, value in source.items() if not key.startswith('GIT_')}
+    env['GIT_OPTIONAL_LOCKS'] = '0'  # status must not rewrite an index
+    return env
+
+
+def child_env(environ=None):
+    """Environment for the agent process without inherited secrets or Git redirection."""
+    source = os.environ if environ is None else environ
+    env = {key: value for key, value in source.items()
+           if key not in SECRET_ENV_NAMES and not key.startswith(SECRET_ENV_PREFIXES)
+           and not SECRET_ENV_PATTERN.search(key)}
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
 
 
 def git(*args, cwd=REPO):
-    return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+    return subprocess.check_output(['git', *args], cwd=cwd, text=True, env=git_env()).strip()
 
 
 def validate_sha(sha):
@@ -36,7 +66,7 @@ def validate_sha(sha):
     if git('rev-parse', '--verify', sha + '^{commit}') != sha:
         raise ValueError('Commit does not resolve to the supplied SHA')
     # Never accept a SHA from an unrelated local task.
-    subprocess.run(['git', 'merge-base', '--is-ancestor', 'c332fe8eb0988de7d08eaabeaef59e9124cb5ea8', sha], cwd=REPO, check=True)
+    subprocess.run(['git', 'merge-base', '--is-ancestor', BASELINE, sha], cwd=REPO, check=True, env=git_env())
 
 
 @contextmanager
@@ -50,17 +80,42 @@ def lock():
         yield
 
 
+def check_existing_worktree(path, sha):
+    """Reuse a directory only if it is this repository's own clean worktree at sha."""
+    if path.is_symlink():
+        raise ValueError('Existing review worktree path is a symbolic link')
+    if Path(git('rev-parse', '--show-toplevel', cwd=path)).resolve() != path.resolve():
+        raise ValueError('Existing review path is not the top level of a Git worktree')
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path)).resolve()
+    if common != Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve():
+        raise ValueError('Existing review path belongs to a different repository')
+    if common == Path(git('rev-parse', '--path-format=absolute', '--git-dir', cwd=path)).resolve():
+        raise ValueError('Existing review path is the main checkout, not a separate worktree')
+    if git('rev-parse', 'HEAD', cwd=path) != sha or git('status', '--porcelain', cwd=path):
+        raise ValueError('Existing review worktree is changed; preserve and reconcile it first')
+
+
+def integrity_violations(sha, output_sha, coordinator_status):
+    """Post-job checks of the exact-SHA and frozen-coordinator contract."""
+    violations = []
+    if output_sha != sha:
+        violations.append(f'worktree HEAD moved from {sha} to {output_sha}')
+    if coordinator_status:
+        violations.append('coordinator checkout changed during the job')
+    return violations
+
+
 def prepare(agent, sha):
     validate_sha(sha)
     if git('status', '--porcelain'):
         raise ValueError('Coordinator checkout must be clean before handing off')
     path = WORKTREES / f'issue81-{agent}-{sha[:12]}'
     WORKTREES.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if git('rev-parse', 'HEAD', cwd=path) != sha or git('status', '--porcelain', cwd=path):
-            raise ValueError('Existing review worktree is changed; preserve and reconcile it first')
+    if path.exists() or path.is_symlink():
+        check_existing_worktree(path, sha)
     else:
-        subprocess.run(['git', 'worktree', 'add', '--detach', str(path), sha], cwd=REPO, check=True)
+        subprocess.run(['git', 'worktree', 'add', '--detach', str(path), sha], cwd=REPO, check=True,
+                       env=git_env())
     return path
 
 
@@ -84,14 +139,15 @@ def agent_command(agent, path, mode):
 
 
 def run(agent, sha, mode, prompt_path):
+    # Validate inputs before a worktree or job directory is created.
+    request = prompt_path.read_text()
+    if len(request.encode()) > 100_000:
+        raise ValueError('Prompt too large')
     with lock():
         path = prepare(agent, sha)
-        request = prompt_path.read_text()
-        if len(request.encode()) > 100_000:
-            raise ValueError('Prompt too large')
+        command = agent_command(agent, path, mode)
         job = STATE / f'{time.time_ns()}-{agent}-{sha[:12]}'
         job.mkdir(mode=0o700)
-        command = agent_command(agent, path, mode)
         instructions = (
             f'Authorized Issue #81 {mode} job. Exact input SHA: {sha}. Work only in {path}.\n'
             'Read AGENTS.md and CLAUDE.md. No production, hardware, MQTT/DB, SSH, Docker, network, '
@@ -108,17 +164,18 @@ def run(agent, sha, mode, prompt_path):
         before = {'input_sha': sha, 'agent': agent, 'mode': mode, 'worktree': str(path),
                   'prompt_sha256': hashlib.sha256(instructions.encode()).hexdigest(), 'command': command}
         (job/'request.json').write_text(json.dumps(before, indent=2)+'\n')
-        env = dict(os.environ)
-        for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'SSH_AUTH_SOCK'):
-            env.pop(key, None)
-        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        env = child_env()
         with (job/'events.jsonl').open('w') as output, (job/'stderr.log').open('w') as err:
             proc = subprocess.run(command, input=instructions, text=True, cwd=path, env=env, stdout=output, stderr=err)
         after = {**before, 'exit_code': proc.returncode, 'output_sha': git('rev-parse','HEAD',cwd=path),
                  'worktree_status': git('status','--porcelain',cwd=path),
                  'coordinator_status': git('status','--porcelain'), 'log_directory': str(job)}
+        after['integrity_violations'] = integrity_violations(sha, after['output_sha'], after['coordinator_status'])
         (job/'result.json').write_text(json.dumps(after,indent=2)+'\n')
         print(json.dumps(after,indent=2))
+        if after['integrity_violations']:
+            print('Job result is not valid for handoff: ' + '; '.join(after['integrity_violations']), file=sys.stderr)
+            return 3
         return proc.returncode
 
 
@@ -143,6 +200,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(str(exc),file=sys.stderr)
         sys.exit(2)

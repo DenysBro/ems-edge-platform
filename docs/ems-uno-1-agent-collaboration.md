@@ -121,9 +121,22 @@ python3 /opt/ems-dev/ems-edge-platform/tools/agents/handoff.py run \
 ```
 
 Prompts state allowed files, invariants, test commands, prohibitions and
-expected output. They contain no keys. The helper strips API-key and
-SSH-agent variables from the child environment; provider CLIs use their own
-saved login. Model defaults are retained. The helper does not launch or
+expected output. They contain no keys. The helper removes from the child
+environment the provider API-key and SSH-agent variables, every variable whose
+name looks like a secret (`TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`,
+`API_KEY`, `PRIVATE_KEY`, `ASKPASS`) and all `AWS_*` and `GIT_*` variables;
+provider CLIs use their own saved login. The helper's own Git calls also
+ignore inherited `GIT_*` variables, so `GIT_DIR` or `GIT_WORK_TREE` cannot
+redirect the SHA and clean-checkout checks to another repository.
+
+An existing review directory is reused only when it is a real directory (not a
+symbolic link), the top level of a separate worktree of the coordinator
+repository, at the exact SHA and clean. After the job the helper records
+`integrity_violations` in `result.json` and exits with status 3 when the
+worktree HEAD no longer equals the input SHA or the coordinator checkout is
+no longer clean; such a result is not valid for handoff. Status 2 is a refused
+or failed precondition; any other status is the agent's own exit status.
+Model defaults are retained. The helper does not launch or
 configure EMS services, activate licenses or touch physical equipment.
 
 ## Verification and limitations
@@ -134,14 +147,23 @@ configure EMS services, activate licenses or touch physical equipment.
   `c332fe8eb0988de7d08eaabeaef59e9124cb5ea8`.
 - PASS: direct bubblewrap probe allowed a temporary-directory write, denied
   a HOME write, and exposed no external network route.
-- PASS: coordinator tests reject abbreviated/option SHAs, dirty checkouts
-  and overlapping jobs; Codex command retains sandbox/no-approval settings.
+- PASS: coordinator tests reject abbreviated/option SHAs, dirty checkouts,
+  overlapping jobs, foreign or symlinked review directories, inherited secret
+  and `GIT_*` variables, and a moved HEAD after the job; Codex command retains
+  sandbox/no-approval settings.
 - PASS: sequential Codex → Claude → Codex → Claude exchange at the exact
   baseline SHA. Both native agents returned ACK and executed the sandbox
   probe: `home_write_denied=true`, `no_ipv4_routes=true`. Claude
   initially reported a permission-denied probe honestly; the fixed, explicitly
   allowed probe subsequently ran inside the sandbox. Review worktrees are clean.
   This is a handoff smoke test, not an independent Foundation review.
+- Limitation: the read-deny list for credentials and canonical/production
+  checkouts exists only in the Claude job policy. The Codex invocation passes
+  no equivalent read restriction; it relies on the Codex sandbox write limits
+  and disabled network. Whether a Codex job can read `~/.ssh`, `~/.claude` or
+  `/opt/ems` has not been tested. Review Codex transcripts before sharing them.
+- Limitation: the coordinator tests use mocks and synthetic paths. They do not
+  execute either CLI, so the CLI flags are covered only by the smoke test above.
 - This development setup does not close runtime isolation Gate A or hardware
   Gates B–E. No connection to production Hems-rpi, EMS startup, HIL, reboot,
   watchdog/BIOS/network change, merge or deployment is part of this setup.
