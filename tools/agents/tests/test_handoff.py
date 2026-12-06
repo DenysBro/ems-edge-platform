@@ -39,7 +39,9 @@ class HandoffTests(unittest.TestCase):
                   'ANTHROPIC_API_KEY': 'x', 'CLAUDE_CODE_OAUTH_TOKEN': 'x', 'OPENAI_API_KEY': 'x',
                   'SSH_AUTH_SOCK': '/run/agent', 'GH_TOKEN': 'x', 'GITHUB_TOKEN': 'x',
                   'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_PROFILE': 'prod', 'MQTT_PASSWORD': 'x',
-                  'GIT_DIR': '/elsewhere/.git', 'GIT_ASKPASS': '/bin/helper'}
+                  'GIT_DIR': '/elsewhere/.git', 'GIT_ASKPASS': '/bin/helper',
+                  'DATABASE_URL': 'postgresql://synthetic:synthetic@invalid/db',
+                  'CONNECTION_STRING': 'synthetic-auth', 'LD_PRELOAD': '/tmp/untrusted.so'}
         env = handoff.child_env(source)
         self.assertEqual({'PATH': '/usr/bin', 'HOME': '/home/x', 'LANG': 'C.UTF-8',
                           'PYTHONDONTWRITEBYTECODE': '1'}, env)
@@ -134,5 +136,27 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(3, handoff.run('codex', sha, 'audit', prompt))
                 self.assertNotIn('GIT_DIR', run.call_args.kwargs['env'])
                 self.assertNotIn('GH_TOKEN', run.call_args.kwargs['env'])
+
+    def test_clean_coordinator_head_change_and_readonly_edits_invalidate_job(self):
+        sha = 'a' * 40
+        for violation in ['coordinator_head', 'readonly_edit']:
+            with self.subTest(violation=violation), tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp);prompt=path/'prompt.txt';prompt.write_text('review')
+                coordinator_reads=[]
+                def fake_git(*args, cwd=handoff.REPO):
+                    if args == ('rev-parse','HEAD'):
+                        if cwd == handoff.REPO:
+                            coordinator_reads.append(True)
+                            if violation=='coordinator_head' and len(coordinator_reads)>1:
+                                return 'b'*40
+                        return sha
+                    return ' M edited' if cwd==path and violation=='readonly_edit' else ''
+                with patch.object(handoff,'STATE',path/'state'), \
+                     patch.object(handoff,'prepare',return_value=path), \
+                     patch.object(handoff,'agent_command',return_value=['agent']), \
+                     patch.object(handoff,'git',fake_git), \
+                     patch.object(handoff.subprocess,'run') as run, patch('builtins.print'):
+                    run.return_value.returncode=0
+                    self.assertEqual(3,handoff.run('codex',sha,'audit',prompt))
 
 if __name__=='__main__':unittest.main()

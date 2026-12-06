@@ -25,13 +25,13 @@ STATE = HOME_DIR / '.local/state/ems-agent-handoff'
 SETTINGS = HOME_DIR / '.config/ems-agent-handoff/claude-settings.json'
 ALLOWED_MODES = ('audit', 'audit-fix')
 BASELINE = 'c332fe8eb0988de7d08eaabeaef59e9124cb5ea8'
-# Explicit names plus a name pattern: a list of six names alone let other
-# inherited secrets (for example GH_TOKEN) reach the agent process.
-SECRET_ENV_NAMES = frozenset(('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
-                              'OPENAI_API_KEY', 'CODEX_API_KEY', 'SSH_AUTH_SOCK'))
-SECRET_ENV_PATTERN = re.compile(
-    r'TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ASKPASS|AUTH_SOCK', re.IGNORECASE)
-SECRET_ENV_PREFIXES = ('AWS_', 'GIT_')
+# Only CLI/session locations and locale are inherited. Names such as
+# DATABASE_URL can carry credentials without any recognizable secret keyword.
+CHILD_ENV_NAMES = frozenset((
+    'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'TZ', 'TERM', 'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+    'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+))
 
 
 def git_env(environ=None):
@@ -49,9 +49,7 @@ def git_env(environ=None):
 def child_env(environ=None):
     """Environment for the agent process without inherited secrets or Git redirection."""
     source = os.environ if environ is None else environ
-    env = {key: value for key, value in source.items()
-           if key not in SECRET_ENV_NAMES and not key.startswith(SECRET_ENV_PREFIXES)
-           and not SECRET_ENV_PATTERN.search(key)}
+    env = {key: value for key, value in source.items() if key in CHILD_ENV_NAMES}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     return env
 
@@ -122,6 +120,12 @@ def prepare(agent, sha):
 def agent_command(agent, path, mode):
     if agent == 'claude':
         settings = json.loads(SETTINGS.read_text())
+        # Explicit metadata paths supplement parent-directory denials.
+        settings['sandbox']['filesystem']['denyWrite'].extend([
+            str(path / '.git'),
+            git('rev-parse', '--absolute-git-dir', cwd=path),
+            git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path),
+        ])
         if mode == 'audit':
             settings['sandbox']['filesystem']['denyWrite'].append(str(path))
         # restricted confines file tools; sandbox confines shell processes.
@@ -146,6 +150,7 @@ def run(agent, sha, mode, prompt_path):
     with lock():
         path = prepare(agent, sha)
         command = agent_command(agent, path, mode)
+        coordinator_sha = git('rev-parse', 'HEAD')
         job = STATE / f'{time.time_ns()}-{agent}-{sha[:12]}'
         job.mkdir(mode=0o700)
         instructions = (
@@ -162,6 +167,7 @@ def run(agent, sha, mode, prompt_path):
             + request
         )
         before = {'input_sha': sha, 'agent': agent, 'mode': mode, 'worktree': str(path),
+                  'coordinator_input_sha': coordinator_sha,
                   'prompt_sha256': hashlib.sha256(instructions.encode()).hexdigest(), 'command': command}
         (job/'request.json').write_text(json.dumps(before, indent=2)+'\n')
         env = child_env()
@@ -169,8 +175,14 @@ def run(agent, sha, mode, prompt_path):
             proc = subprocess.run(command, input=instructions, text=True, cwd=path, env=env, stdout=output, stderr=err)
         after = {**before, 'exit_code': proc.returncode, 'output_sha': git('rev-parse','HEAD',cwd=path),
                  'worktree_status': git('status','--porcelain',cwd=path),
-                 'coordinator_status': git('status','--porcelain'), 'log_directory': str(job)}
+                 'coordinator_status': git('status','--porcelain'),
+                 'coordinator_output_sha': git('rev-parse', 'HEAD'), 'log_directory': str(job)}
         after['integrity_violations'] = integrity_violations(sha, after['output_sha'], after['coordinator_status'])
+        if after['coordinator_output_sha'] != coordinator_sha:
+            after['integrity_violations'].append('coordinator HEAD moved during the job')
+        if mode == 'audit' and after['worktree_status']:
+            after['integrity_violations'].append('read-only review worktree changed during the job')
+        after['handoff_exit_code'] = 3 if after['integrity_violations'] else proc.returncode
         (job/'result.json').write_text(json.dumps(after,indent=2)+'\n')
         print(json.dumps(after,indent=2))
         if after['integrity_violations']:

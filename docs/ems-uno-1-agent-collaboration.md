@@ -121,10 +121,11 @@ python3 /opt/ems-dev/ems-edge-platform/tools/agents/handoff.py run \
 ```
 
 Prompts state allowed files, invariants, test commands, prohibitions and
-expected output. They contain no keys. The helper removes from the child
-environment the provider API-key and SSH-agent variables, every variable whose
-name looks like a secret (`TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`,
-`API_KEY`, `PRIVATE_KEY`, `ASKPASS`) and all `AWS_*` and `GIT_*` variables;
+expected output. They contain no keys. The child receives only an explicit
+allowlist of HOME/user identity, PATH/shell, locale/timezone, temporary-directory
+and CLI/XDG configuration-location variables. All other inherited values,
+including credential-bearing database/broker URLs, proxy auth, loader overrides,
+API keys, SSH agent and `GIT_*` variables, are omitted;
 provider CLIs use their own saved login. The helper's own Git calls also
 ignore inherited `GIT_*` variables, so `GIT_DIR` or `GIT_WORK_TREE` cannot
 redirect the SHA and clean-checkout checks to another repository.
@@ -134,7 +135,11 @@ symbolic link), the top level of a separate worktree of the coordinator
 repository, at the exact SHA and clean. After the job the helper records
 `integrity_violations` in `result.json` and exits with status 3 when the
 worktree HEAD no longer equals the input SHA or the coordinator checkout is
-no longer clean; such a result is not valid for handoff. Status 2 is a refused
+no longer clean, its HEAD changed even with a clean tree, or an `audit` job
+changed its review worktree. Such a result is not valid for handoff.
+`handoff_exit_code` records the coordinator status; `exit_code` remains the
+agent process status. Explicit Git metadata paths are also write-denied in the
+Claude job settings. Status 2 is a refused
 or failed precondition; any other status is the agent's own exit status.
 Model defaults are retained. The helper does not launch or
 configure EMS services, activate licenses or touch physical equipment.
@@ -177,3 +182,10 @@ configure EMS services, activate licenses or touch physical equipment.
 - [Codex non-interactive execution](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 Use the installed CLI help to resolve flag differences between versions.
+
+The helper intentionally targets ems-controller. The one-off review of this
+setup repository was launched by the trusted coordinator in a separate
+edge-platform worktree, using the same `agent_command` policy and exclusive
+lease, with explicit input/output SHA and status logging. It was not a nested
+agent invocation. Host-side checks found none of the synthetic sandbox-only
+placeholder files reported by Claude; they were not committed.
