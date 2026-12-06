@@ -1,0 +1,57 @@
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": true,
+    "excludedCommands": [],
+    "filesystem": {
+      "denyRead": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.codex",
+        "~/.claude/.credentials.json",
+        "/opt/ems",
+        "/opt/ems-platform"
+      ],
+      "denyWrite": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.codex",
+        "~/.claude",
+        "/opt/ems",
+        "/opt/ems-platform",
+        "/opt/ems-dev/ems-controller",
+        "/opt/ems-dev/ems-edge-platform"
+      ]
+    },
+    "network": {
+      "allowedDomains": [],
+      "allowAllUnixSockets": false,
+      "allowLocalBinding": false
+    }
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.codex/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(//opt/ems/**)",
+      "Read(//opt/ems-platform/**)",
+      "Bash(sudo *)",
+      "Bash(ssh *)",
+      "Bash(docker *)",
+      "Bash(codex *)",
+      "Bash(claude *)",
+      "Bash(git push *)",
+      "Bash(git fetch *)",
+      "Bash(git pull *)",
+      "Bash(git merge *)",
+      "Bash(git reset *)",
+      "Bash(git clean *)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  }
+}
